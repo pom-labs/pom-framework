@@ -45,12 +45,12 @@ final class Storage {
 		return $this->locked( 'oauth:' . $client, $callback );
 	}
 
-	/** Serialize setup and OAuth changes on the writer to keep grants and revocation consistent. */
+	/** Serialize MCP changes on the writer so related settings and grants stay consistent. */
 	public function locked( string $scope, callable $callback ) {
 		global $wpdb;
 		$table = $this->tokens_table();
 		$identity = $table . ':' . $scope;
-		if ( strpos( $scope, 'review-admission:' ) === 0 ) {
+		if ( $scope === 'settings' || strpos( $scope, 'review-admission:' ) === 0 ) {
 			$table = $wpdb->options;
 			$identity = DB_NAME . ':' . $table . ':' . $scope;
 		}

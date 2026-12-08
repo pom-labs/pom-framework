@@ -2,8 +2,11 @@
 
 namespace POMFramework\Mcp;
 
+use WP_Error;
+
 /** Own site settings and credential lifecycle through the standard WordPress admin. */
 final class Admin {
+	public const CONTROLS_FILTER = 'pom_mcp_admin_controls';
 	private const PAGE = 'pom-mcp';
 	private const ACTION = 'pom_mcp_settings';
 	private Bootstrap $bootstrap;
@@ -58,6 +61,30 @@ CSS
 		return admin_url( 'options-general.php?page=' . self::PAGE );
 	}
 
+	/** Use one allowlist for the rendered controls and their admin-post actions. */
+	private static function controls(): array {
+		$controls = array( 'enabled', 'oauth', 'writes', 'write_permissions', 'rate_limit', 'origins', 'credentials' );
+		if ( ! AccountGateway::registered() ) {
+			$controls[] = 'account_destination';
+			$controls[] = 'api_key';
+			if ( is_multisite() && ! is_main_site() ) {
+				$controls[] = 'network_destination';
+			}
+			if ( current_user_can( 'manage_options' ) ) {
+				$controls[] = 'service_user';
+			}
+		}
+
+		/**
+		 * Restrict which site MCP controls the current manager can see and use.
+		 *
+		 * @param string[] $controls Available settings keys and the Credentials panel key.
+		 * @param int      $user_id  Current WordPress user ID.
+		 */
+		$allowed = apply_filters( self::CONTROLS_FILTER, $controls, get_current_user_id() );
+		return array_fill_keys( array_intersect( $controls, (array) $allowed ), true );
+	}
+
 	public function handle(): void {
 		if ( ! Settings::can_manage_site_mcp() || ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' ) {
 			wp_die( esc_html__( 'You cannot change POM MCP settings on this site.', 'pom-framework' ), '', array( 'response' => 403 ) );
@@ -67,10 +94,23 @@ CSS
 		if ( $action === 'download_skill' ) {
 			$this->download_skill();
 		}
+		$controls = self::controls();
+		if ( in_array( $action, array( 'rotate_key', 'revoke_key', 'revoke_agent' ), true ) && ! isset( $controls['credentials'] ) ) {
+			wp_die( esc_html__( 'You cannot manage POM MCP credentials on this site.', 'pom-framework' ), '', array( 'response' => 403 ) );
+		}
 		$storage = new Storage();
 		switch ( $action ) {
 			case 'save':
-				$this->save( $storage );
+				$result = $storage->locked( 'settings', function () use ( $storage, $controls ) {
+					// The bootstrap can cache the option before another manager saves it.
+					wp_cache_delete( 'alloptions', 'options' );
+					wp_cache_delete( 'notoptions', 'options' );
+					wp_cache_delete( Settings::OPTION, 'options' );
+					return $this->save( $storage, $controls );
+				} );
+				if ( is_wp_error( $result ) ) {
+					wp_die( esc_html( $result->get_error_message() ), '', array( 'response' => $result->get_error_data( $result->get_error_code() )['status'] ?? 500 ) );
+				}
 				( new Log( $storage ) )->record( 'settings_saved', 'success', self::admin_actor() );
 				break;
 			case 'rotate_key':
@@ -119,65 +159,80 @@ CSS
 		exit;
 	}
 
-	private function save( Storage $storage ): void {
+	private function save( Storage $storage, array $controls ): ?WP_Error {
 		$current = Settings::get();
-		$administrator = current_user_can( 'manage_options' );
-		$permissions = (array) $current['write_permissions'];
-		$posted = (array) ( $_POST['write_permissions'] ?? array() );
-		foreach ( $this->bootstrap->write_permissions() as $group => $label ) {
-			// The hidden input preserves an unchecked value; missing groups may be inactive.
-			if ( in_array( $posted[ $group ] ?? null, array( '0', '1' ), true ) ) {
-				$permissions[ $group ] = $posted[ $group ] === '1';
+		$changes = array();
+		foreach ( array( 'enabled', 'oauth', 'writes', 'account_destination', 'api_key' ) as $field ) {
+			if ( isset( $controls[ $field ] ) ) {
+				$changes[ $field ] = self::field( $field ) === '1';
 			}
 		}
-		$settings = array(
-			'enabled' => self::field( 'enabled' ) === '1',
-			'oauth' => self::field( 'oauth' ) === '1',
-			'writes' => self::field( 'writes' ) === '1',
-			'write_permissions' => $permissions,
-			'network_destination' => is_multisite() && ! is_main_site() && self::field( 'network_destination' ) !== '' ? self::field( 'network_destination' ) === '1' : (bool) $current['network_destination'],
-			'account_destination' => ! AccountGateway::registered() && self::field( 'account_destination' ) === '1',
-			'api_key' => ! AccountGateway::registered() && self::field( 'api_key' ) === '1',
-			'service_user' => $administrator ? absint( self::field( 'service_user' ) ) : (int) $current['service_user'],
-			'rate_limit' => max( 1, min( 600, absint( self::field( 'rate_limit' ) ) ) ),
-			'origins' => array(),
-		);
-		$origins = preg_split( '/\R/', trim( substr( self::field( 'origins' ), 0, 4096 ) ), -1, PREG_SPLIT_NO_EMPTY );
-		foreach ( $origins ?: array() as $origin ) {
-			$origin = trim( $origin );
-			$canonical = RequestPolicy::origin_from_url( $origin );
-			if ( $canonical === '' || $canonical !== untrailingslashit( $origin ) || count( $settings['origins'] ) >= 20 ) {
-				wp_die( esc_html__( 'Enter up to 20 exact origins using their scheme, host and optional port.', 'pom-framework' ), '', array( 'response' => 400 ) );
+		if ( isset( $controls['write_permissions'] ) ) {
+			$permissions = (array) $current['write_permissions'];
+			$posted = (array) ( $_POST['write_permissions'] ?? array() );
+			foreach ( $this->bootstrap->write_permissions() as $group => $label ) {
+				// The hidden input preserves an unchecked value; missing groups may be inactive.
+				if ( in_array( $posted[ $group ] ?? null, array( '0', '1' ), true ) ) {
+					$permissions[ $group ] = $posted[ $group ] === '1';
+				}
 			}
-			$settings['origins'][] = $canonical;
+			$changes['write_permissions'] = $permissions;
 		}
-		$settings['origins'] = array_values( array_unique( $settings['origins'] ) );
-		$service_user = $administrator ? $settings['service_user'] : get_current_user_id();
-		$key = get_option( Settings::API_KEY, array() );
-		$valid_existing = $service_user === 0 && is_array( $key ) && Settings::api_key_user( $key, $settings ) > 0;
-		if ( $settings['api_key'] && ! $valid_existing && ! Settings::actor_can_connect( $service_user ) ) {
-			wp_die( esc_html__( 'Choose an existing service user with access to this site.', 'pom-framework' ), '', array( 'response' => 400 ) );
+		if ( isset( $controls['network_destination'] ) && self::field( 'network_destination' ) !== '' ) {
+			$changes['network_destination'] = self::field( 'network_destination' ) === '1';
+		}
+		if ( isset( $controls['service_user'] ) ) {
+			$changes['service_user'] = absint( self::field( 'service_user' ) );
+		}
+		if ( isset( $controls['rate_limit'] ) ) {
+			$changes['rate_limit'] = max( 1, min( 600, absint( self::field( 'rate_limit' ) ) ) );
+		}
+		if ( isset( $controls['origins'] ) ) {
+			$origins = preg_split( '/\R/', trim( substr( self::field( 'origins' ), 0, 4096 ) ), -1, PREG_SPLIT_NO_EMPTY );
+			$allowed_origins = array();
+			foreach ( $origins ?: array() as $origin ) {
+				$origin = trim( $origin );
+				$canonical = RequestPolicy::origin_from_url( $origin );
+				if ( $canonical === '' || $canonical !== untrailingslashit( $origin ) || count( $allowed_origins ) >= 20 ) {
+					return new WP_Error( 'pom_mcp_invalid_origins', __( 'Enter up to 20 exact origins using their scheme, host and optional port.', 'pom-framework' ), array( 'status' => 400 ) );
+				}
+				$allowed_origins[] = $canonical;
+			}
+			$changes['origins'] = array_values( array_unique( $allowed_origins ) );
+		}
+		$settings = array_replace( $current, $changes );
+		if ( $settings['api_key'] && ( isset( $controls['api_key'] ) || isset( $controls['service_user'] ) ) ) {
+			$service_user = current_user_can( 'manage_options' ) ? (int) $settings['service_user'] : get_current_user_id();
+			$key = get_option( Settings::API_KEY, array() );
+			$valid_existing = $service_user === 0 && is_array( $key ) && Settings::api_key_user( $key, $settings ) > 0;
+			if ( ! $valid_existing && ! Settings::actor_can_connect( $service_user ) ) {
+				return new WP_Error( 'pom_mcp_invalid_service_user', __( 'Choose an existing service user with access to this site.', 'pom-framework' ), array( 'status' => 400 ) );
+			}
 		}
 		if ( $settings['enabled'] ) {
 			$requirements = $this->bootstrap->requirements();
 			if ( $requirements !== '' ) {
-				wp_die( esc_html( $requirements ), '', array( 'response' => 400 ) );
+				return new WP_Error( 'pom_mcp_requirements', $requirements, array( 'status' => 400 ) );
 			}
 			if ( ! $settings['api_key'] && ( ! $settings['oauth'] || ! get_option( 'permalink_structure' ) ) ) {
-				wp_die( esc_html__( 'Enable API key access or turn on OAuth with pretty permalinks.', 'pom-framework' ), '', array( 'response' => 400 ) );
+				return new WP_Error( 'pom_mcp_authentication_required', __( 'Enable API key access or turn on OAuth with pretty permalinks.', 'pom-framework' ), array( 'status' => 400 ) );
 			}
 			$result = $storage->install();
 			if ( is_wp_error( $result ) ) {
-				wp_die( esc_html( $result->get_error_message() ) );
+				return $result;
 			}
 			if ( Settings::identity() === '' ) {
-				wp_die( esc_html__( 'POM MCP could not create a valid site identity.', 'pom-framework' ) );
+				return new WP_Error( 'pom_mcp_identity_unavailable', __( 'POM MCP could not create a valid site identity.', 'pom-framework' ) );
 			}
 		}
-		update_option( Settings::OPTION, $settings, true );
-		if ( get_option( Settings::OPTION ) !== $settings ) {
-			wp_die( esc_html__( 'POM MCP settings could not be saved.', 'pom-framework' ) );
+		// Persist only allowed changes, keeping hidden fields and implicit defaults intact.
+		$stored = get_option( Settings::OPTION, array() );
+		$updated = array_replace( is_array( $stored ) ? $stored : array(), $changes );
+		update_option( Settings::OPTION, $updated, true );
+		if ( get_option( Settings::OPTION, array() ) !== $updated ) {
+			return new WP_Error( 'pom_mcp_settings_unavailable', __( 'POM MCP settings could not be saved.', 'pom-framework' ) );
 		}
+		return null;
 	}
 
 	private function rotate_key( Storage $storage ): void {
@@ -209,6 +264,7 @@ CSS
 			wp_die( esc_html__( 'You cannot manage POM MCP on this site.', 'pom-framework' ), '', array( 'response' => 403 ) );
 		}
 		$settings = Settings::get();
+		$controls = self::controls();
 		$requirements = $this->bootstrap->requirements();
 		$problem = $this->bootstrap->problem() ?: $requirements;
 		$storage = new Storage();
@@ -237,10 +293,10 @@ CSS
 			</section>
 			<section class="pom-mcp-panel" aria-labelledby="pom-mcp-settings-heading">
 				<h2 id="pom-mcp-settings-heading"><?php esc_html_e( 'Settings', 'pom-framework' ); ?></h2>
-				<?php $this->render_settings( $settings, $requirements ); ?>
+				<?php $this->render_settings( $settings, $requirements, $controls ); ?>
 			</section>
 			<?php $this->render_activity( $storage ); ?>
-			<?php if ( $storage->ready() ) : ?>
+			<?php if ( isset( $controls['credentials'] ) && $storage->ready() ) : ?>
 				<section class="pom-mcp-panel" aria-labelledby="pom-mcp-credentials-heading">
 					<?php $this->render_connections( $settings, $storage ); ?>
 				</section>
@@ -278,31 +334,42 @@ CSS
 		<?php
 	}
 
-	private function render_settings( array $settings, string $requirements ): void {
+	private function render_settings( array $settings, string $requirements, array $controls ): void {
 		$gateway = AccountGateway::registered();
-		$permissions = $this->bootstrap->write_permissions();
+		$permissions = isset( $controls['write_permissions'] ) ? $this->bootstrap->write_permissions() : array();
 		?>
 		<form action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" method="post">
 			<?php self::form_fields( 'save' ); ?>
 			<table class="form-table" role="presentation">
+				<?php if ( isset( $controls['enabled'] ) ) : ?>
 				<tr>
 					<th scope="row"><?php esc_html_e( 'Server', 'pom-framework' ); ?></th>
 					<td><label><input type="checkbox" name="enabled" value="1" <?php checked( $settings['enabled'] ); ?>> <?php esc_html_e( 'Enable POM MCP', 'pom-framework' ); ?></label></td>
 				</tr>
+				<?php endif; ?>
+				<?php if ( isset( $controls['oauth'] ) || isset( $controls['api_key'] ) ) : ?>
 				<tr>
 					<th scope="row"><?php esc_html_e( 'Authentication', 'pom-framework' ); ?></th>
 					<td>
-						<label><input type="checkbox" name="oauth" value="1" <?php checked( $settings['oauth'] ); ?>> <?php esc_html_e( 'Allow OAuth', 'pom-framework' ); ?></label>
-						<?php if ( ! $gateway ) : ?><br><label><input type="checkbox" name="api_key" value="1" <?php checked( $settings['api_key'] ); ?>> <?php esc_html_e( 'Allow API key', 'pom-framework' ); ?></label><?php endif; ?>
-						<?php if ( ! get_option( 'permalink_structure' ) ) : ?>
+						<?php if ( isset( $controls['oauth'] ) ) : ?>
+							<label><input type="checkbox" name="oauth" value="1" <?php checked( $settings['oauth'] ); ?>> <?php esc_html_e( 'Allow OAuth', 'pom-framework' ); ?></label>
+						<?php endif; ?>
+						<?php if ( isset( $controls['api_key'] ) ) : ?>
+							<?php if ( isset( $controls['oauth'] ) ) : ?><br><?php endif; ?>
+							<label><input type="checkbox" name="api_key" value="1" <?php checked( $settings['api_key'] ); ?>> <?php esc_html_e( 'Allow API key', 'pom-framework' ); ?></label>
+						<?php endif; ?>
+						<?php if ( isset( $controls['oauth'] ) && ! get_option( 'permalink_structure' ) ) : ?>
 							<p class="description"><?php esc_html_e( 'OAuth requires pretty permalinks.', 'pom-framework' ); ?></p>
 						<?php endif; ?>
 					</td>
 				</tr>
+				<?php endif; ?>
+				<?php if ( isset( $controls['writes'] ) ) : ?>
 				<tr>
 					<th scope="row"><?php esc_html_e( 'Reviewed changes', 'pom-framework' ); ?></th>
 					<td><label><input type="checkbox" name="writes" value="1" <?php checked( $settings['writes'] ); ?>> <?php esc_html_e( 'Allow reviewed changes through OAuth', 'pom-framework' ); ?></label><p class="description"><?php echo esc_html( $gateway ? __( 'Each change requires authorization and approval on its destination website.', 'pom-framework' ) : __( 'Each change requires approval and the connected account’s current WordPress permissions.', 'pom-framework' ) ); ?></p></td>
 				</tr>
+				<?php endif; ?>
 				<?php if ( $permissions ) : ?>
 				<tr>
 					<th scope="row" id="pom-mcp-permissions-heading"><?php esc_html_e( 'Write permissions', 'pom-framework' ); ?></th>
@@ -317,7 +384,7 @@ CSS
 					</td>
 				</tr>
 				<?php endif; ?>
-				<?php if ( is_multisite() && ! is_main_site() && ! $gateway ) : ?>
+				<?php if ( isset( $controls['network_destination'] ) ) : ?>
 				<tr>
 					<th scope="row"><?php esc_html_e( 'Multisite delegation', 'pom-framework' ); ?></th>
 					<td>
@@ -327,13 +394,15 @@ CSS
 					</td>
 				</tr>
 				<?php endif; ?>
-				<?php if ( ! $gateway ) : ?>
+				<?php if ( isset( $controls['account_destination'] ) ) : ?>
 				<tr>
 					<th scope="row"><?php esc_html_e( 'External account connections', 'pom-framework' ); ?></th>
 					<td><label><input type="checkbox" name="account_destination" value="1" <?php checked( $settings['account_destination'] ); ?>> <?php esc_html_e( 'Allow external account connections', 'pom-framework' ); ?></label><p class="description"><?php esc_html_e( 'Lets an external account service connect this website with consent from its WordPress user. Uses this site’s direct MCP endpoint and OAuth.', 'pom-framework' ); ?></p></td>
 				</tr>
+				<?php endif; ?>
+				<?php if ( isset( $controls['service_user'] ) || ( isset( $controls['api_key'], $controls['credentials'] ) && ! current_user_can( 'manage_options' ) ) ) : ?>
 				<tr>
-					<?php if ( current_user_can( 'manage_options' ) ) : ?>
+					<?php if ( isset( $controls['service_user'] ) ) : ?>
 						<th scope="row"><label for="pom-mcp-service-user"><?php esc_html_e( 'API key service user ID', 'pom-framework' ); ?></label></th>
 						<td><input id="pom-mcp-service-user" name="service_user" type="number" min="0" value="<?php echo esc_attr( (string) $settings['service_user'] ); ?>"><p class="description"><?php esc_html_e( 'Used when an administrator generates or rotates the key.', 'pom-framework' ); ?></p></td>
 					<?php else : ?>
@@ -342,10 +411,13 @@ CSS
 					<?php endif; ?>
 				</tr>
 				<?php endif; ?>
+				<?php if ( isset( $controls['rate_limit'] ) ) : ?>
 				<tr>
 					<th scope="row"><label for="pom-mcp-rate"><?php esc_html_e( 'Requests per connection per minute', 'pom-framework' ); ?></label></th>
 					<td><input id="pom-mcp-rate" name="rate_limit" type="number" min="1" max="600" value="<?php echo esc_attr( (string) $settings['rate_limit'] ); ?>"></td>
 				</tr>
+				<?php endif; ?>
+				<?php if ( isset( $controls['origins'] ) ) : ?>
 				<tr>
 					<th scope="row"><label for="pom-mcp-origins"><?php esc_html_e( 'Allowed browser origins', 'pom-framework' ); ?></label></th>
 					<td>
@@ -353,6 +425,7 @@ CSS
 						<p class="description"><?php esc_html_e( 'Enter one origin per line. The site’s own origin is allowed.', 'pom-framework' ); ?></p>
 					</td>
 				</tr>
+				<?php endif; ?>
 			</table>
 			<?php submit_button( null, 'primary', 'submit', true, $requirements !== '' && ! $settings['enabled'] ? array( 'disabled' => 'disabled' ) : array() ); ?>
 		</form>

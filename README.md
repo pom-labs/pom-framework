@@ -749,6 +749,8 @@ If a site's home URL contains a path, map the standard authorization metadata UR
 
 **Skills** lists the packages provided by the products active on this site. A site MCP manager can download a ZIP from **Settings → POM MCP** even before enabling remote access. Extract each skill folder into the AI client's skill directory. A direct MCP connection can call `pom_list_skills` and `pom_get_skill` to read the same manifest and files. Use the manifest revision when fetching individual files. Product skills describe workflows and grant no additional access.
 
+Hosting integrations can narrow the screen with `pom_mcp_admin_controls`. The filter receives the list of controls available in the current site context and the WordPress user ID. Return the keys the user may use from `enabled`, `oauth`, `writes`, `write_permissions`, `network_destination`, `account_destination`, `api_key`, `service_user`, `rate_limit`, `origins` and `credentials`. Excluded settings keep their saved values and submitted values for them are ignored. Excluding `credentials` also denies API key generation, rotation and revocation and OAuth revocation through the settings page. The connection summary, activity and skill downloads remain available to site MCP managers. Integrations can check `Admin::CONTROLS_FILTER` before granting delegated access when several framework versions are installed.
+
 If a client loses the response to a token refresh and immediately disconnects, the OAuth revocation endpoint can still revoke the replacement grant using the previous refresh token during the short refresh recovery window.
 
 ### Register a product
