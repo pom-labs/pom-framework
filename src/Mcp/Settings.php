@@ -88,8 +88,21 @@ final class Settings {
 		return ( $settings['network_destination'] ?? true ) === true;
 	}
 
+	/** Check the assigned site role so capabilities delegated for individual operations cannot grant MCP access. */
 	public static function actor_can_connect( int $user ): bool {
-		return $user > 0 && ( ! is_multisite() || is_user_member_of_blog( $user ) ) && user_can( $user, 'read' );
+		$actor = get_userdata( $user );
+		if ( ! $actor instanceof \WP_User || ( is_multisite() && ! is_user_member_of_blog( $user ) ) || ! $actor->has_cap( 'read' ) ) {
+			return false;
+		}
+
+		// The account gateway routes customer grants. Each destination checks its own site role.
+		if ( AccountGateway::registered() || ( is_multisite() && is_super_admin( $user ) ) ) {
+			return true;
+		}
+
+		$minimum_role = apply_filters( 'pom_mcp_minimum_role', 'administrator' );
+		return in_array( 'administrator', $actor->roles, true )
+			|| ( $minimum_role === 'editor' && in_array( 'editor', $actor->roles, true ) );
 	}
 
 	/** The account controller keeps its own administration policy. */
