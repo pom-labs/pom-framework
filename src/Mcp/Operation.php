@@ -18,6 +18,10 @@ final class Operation {
 	public string $network_group;
 	/** @var string[] Site permission groups. The registry supplies the provider ID by default. */
 	public array $write_groups;
+	/** Temporary authorization is opt-in. The provider classifies the validated, resolved change. */
+	public array $temporary_scopes = array();
+	/** @var callable|null */
+	public $temporary_target = null;
 	/** @var callable */
 	public $permission;
 	/** @var callable */
@@ -47,5 +51,12 @@ final class Operation {
 
 	public function allows_site_writes(): bool {
 		return Settings::write_groups_allowed( $this->write_groups );
+	}
+
+	/** Keep new operations and paid work on exact review unless explicitly eligible. */
+	public function allow_temporary_access( array $scopes, callable $target ): void {
+		if ( $this->effect !== self::WRITE ) { return; }
+		$this->temporary_scopes = $scopes;
+		$this->temporary_target = $target;
 	}
 }

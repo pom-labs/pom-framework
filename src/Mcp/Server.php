@@ -67,7 +67,7 @@ final class Server {
 		foreach ( $this->operations as $operation ) {
 			$id = 'pom-mcp/' . str_replace( '_', '-', $operation->name );
 			$gateway_execution = AccountGateway::requires_execution_scope( $operation->name );
-			$reviewed_change = $gateway_execution || in_array( $operation->name, array( 'pom_prepare_review', 'pom_apply_review', 'pom_network_execute_site' ), true );
+			$reviewed_change = $gateway_execution || in_array( $operation->name, array( 'pom_prepare_review', 'pom_request_write_access', 'pom_apply_review', 'pom_network_execute_site' ), true );
 			$ability = wp_register_ability( $id, array(
 				'label' => $operation->label,
 				'description' => $operation->description,

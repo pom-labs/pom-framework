@@ -7,11 +7,12 @@ use WP_Error;
 
 /** Dispatch reviewed provider operations through the destination's normal cron bootstrap. */
 final class Reviews {
-	public const TOOL_NAMES = array( 'pom_preview_operation', 'pom_prepare_review', 'pom_get_review', 'pom_apply_review', 'pom_get_task' );
+	public const TOOL_NAMES = array( 'pom_preview_operation', 'pom_prepare_review', 'pom_get_review', 'pom_apply_review', 'pom_get_task', ...WriteAccess::TOOLS );
 	private const KIND = 'pom_mcp_reviewed_write';
 	private const ACTION = 'pom_mcp_review';
 	private TokenStore $tokens;
 	private ReviewStore $store;
+	private WriteAccess $access;
 	private ?Network $network;
 	/** @var array<string,Operation> */
 	private array $operations;
@@ -19,6 +20,7 @@ final class Reviews {
 	public function __construct( TokenStore $tokens, array $operations, ?Network $network = null ) {
 		$this->tokens = $tokens;
 		$this->store = new ReviewStore();
+		$this->access = new WriteAccess( $this->store, $tokens, $operations );
 		$this->operations = $operations;
 		$this->network = $network;
 	}
@@ -37,24 +39,35 @@ final class Reviews {
 	public function tools(): array {
 		$id = array( 'type' => 'string', 'format' => 'uuid' );
 		$read = array( 'review_id' => $id );
+		$mode = array( 'type' => 'string', 'enum' => array( 'auto', 'web' ), 'description' => 'Use web to require a signed-in WordPress decision even when temporary access exists.' );
 		$available = array_keys( array_filter( $this->operations, static fn( Operation $operation ): bool => $operation->allows_site_writes() ) );
 		$tools = array(
 			'pom_preview_operation' => array( 'Preview a change', 'Read the exact proposed change and the current revision without opening a review.',
 				array( 'operation' => array( 'type' => 'string', 'enum' => $available ), 'arguments' => array( 'type' => 'object' ) ),
 				array( 'operation', 'arguments' ), array( $this, 'inspect_operation' ) ),
-			'pom_prepare_review' => array( 'Prepare a write review', 'Preview an available operation and request exact approval. Approval does not apply the operation.',
+			'pom_prepare_review' => array( 'Prepare a write review', 'Preview one exact operation. Matching temporary access returns approved. Otherwise request a human decision. Approval does not apply the operation.',
 				array( 'operation' => array( 'type' => 'string', 'enum' => $available ), 'arguments' => array( 'type' => 'object' ),
-					'review_mode' => array( 'type' => 'string', 'enum' => array( 'auto', 'web' ), 'description' => 'Use web to require a signed-in WordPress decision.' ) ),
+					'review_mode' => $mode ),
 				array( 'operation', 'arguments' ), array( $this, 'prepare' ) ),
 			'pom_get_review' => array( 'Get a write review', 'Get the status and receipt of a review requested by this connection.', $read, array( 'review_id' ), array( $this, 'inspect' ) ),
 			'pom_apply_review' => array( 'Queue a reviewed change', 'Queue the exact reviewed operation after approval. Poll the returned task instead of repeating the write.', $read,
 				array( 'review_id' ), array( $this, 'enqueue' ) ),
 		);
+		$scopes = array_keys( $this->access->catalog() );
+		if ( $scopes ) {
+			$tools['pom_get_write_access'] = array( 'Check temporary write access', 'List supported scopes and current temporary authorizations on this direct connection.', array(), array(), array( $this->access, 'discover' ) );
+			$tools['pom_request_write_access'] = array( 'Request temporary write access', 'Ask the user once for the necessary direct site scopes. Check pom_get_review, then prepare individual changes as usual. Never apply the access request itself.',
+				array( 'scopes' => array( 'type' => 'array', 'minItems' => 1, 'maxItems' => count( $scopes ), 'uniqueItems' => true, 'items' => array( 'type' => 'string', 'enum' => $scopes ) ),
+					'duration_minutes' => array( 'type' => 'integer', 'enum' => WriteAccess::DURATIONS, 'default' => 60 ),
+					'page_id' => array( 'type' => 'integer', 'minimum' => 1, 'description' => 'Limit publish and/or homepage access to one existing page. Omit for site-wide access.' ),
+					'review_mode' => $mode ), array( 'scopes' ), array( $this->access, 'request' ) );
+		}
 		$operations = array( 'pom_get_task' => self::task_tool() );
 		if ( ! $available ) { unset( $tools['pom_preview_operation'], $tools['pom_prepare_review'] ); }
 		foreach ( $tools as $name => [ $label, $description, $properties, $required, $execute ] ) {
-			$operations[ $name ] = new Operation( $name, $label, $description, Operation::READ,
-				array( 'type' => 'object', 'additionalProperties' => false, 'properties' => $properties, 'required' => $required ), '__return_true', $execute );
+			$schema = array( 'type' => 'object', 'additionalProperties' => false, 'properties' => $properties );
+			if ( $required ) { $schema['required'] = $required; }
+			$operations[ $name ] = new Operation( $name, $label, $description, Operation::READ, $schema, '__return_true', $execute );
 		}
 		return $operations;
 	}
@@ -80,16 +93,20 @@ final class Reviews {
 	}
 
 	private function allows_record( array $record, array $actor ): bool {
+		if ( isset( $record['access'] ) ) {
+			return ! AccountDestination::actor( $actor ) && ! AccountGateway::registered();
+		}
 		if ( isset( $record['network'] ) ) {
 			return $this->network && $this->network->review_allowed( $record, $actor );
 		}
 		$operation = $this->operations[ $record['entries'][0]['tool'] ?? '' ] ?? null;
-		return $operation && $operation->allows_site_writes() && ( ! AccountDestination::actor( $actor ) || AccountDestination::allows( $operation ) );
+		return $operation && $operation->allows_site_writes() && ( ! AccountDestination::actor( $actor ) || AccountDestination::allows( $operation ) )
+			&& $this->access->valid( $record, $actor, $operation );
 	}
 
 	public function authorizes( array $actor ): bool {
 		return ( $actor['auth_type'] ?? '' ) === 'oauth' && (int) ( $actor['user_id'] ?? 0 ) === get_current_user_id()
-			&& Settings::writes_enabled() && in_array( Settings::WRITE_SCOPE, $actor['scopes'] ?? array(), true );
+			&& Settings::get()['enabled'] && Settings::writes_enabled() && in_array( Settings::WRITE_SCOPE, $actor['scopes'] ?? array(), true );
 	}
 
 	public function account_operations(): array {
@@ -117,45 +134,52 @@ final class Reviews {
 		if ( is_wp_error( $preview ) ) { return $preview; }
 		$mode = $operation->effect === Operation::COST || AccountDestination::actor( $actor ) ? 'web' : ( $input['review_mode'] ?? 'auto' );
 		$record = self::record( $operation->label, $name, $args, $preview, $actor, $mode );
+		$record = $this->access->authorize( $record, $actor, $operation );
 		$id = $this->store->create( $record );
 		return is_wp_error( $id ) ? $id : self::describe( $id, $record );
 	}
 
 	public function inspect( array $input, array $actor ) {
 		[ $record ] = $this->store->load( $input['review_id'] );
-		return $this->owns( $record, $actor ) ? self::describe( $input['review_id'], $record ) : $this->unavailable();
+		if ( ! $this->owns( $record, $actor ) ) { return $this->unavailable(); }
+		if ( $record['status'] === 'approved' && isset( $record['decision']['access_id'] ) && ! $this->allows_record( $record, $actor ) ) {
+			$record['status'] = 'access_inactive';
+		}
+		return self::describe( $input['review_id'], $record );
 	}
 
 	/** Only a response to an outstanding human confirmation can use this path. */
-	public function client_decide( string $id, array $actor, string $decision ) {
+	public function client_decide( string $id, array $actor, string $decision, ?int $minutes = null ) {
 		$record = $this->store->load( $id );
 		if ( ! $this->owns( $record[0], $actor ) || ! $this->authorizes( $this->tokens->resume( self::reference( $actor ) ) ) || ! $this->allows_record( $record[0], $actor ) ) { return $this->unavailable(); }
-		$result = $this->store->decide( $record, $decision, 'mcp_client' );
-		$this->log_decision( $decision, $result, $actor );
+		$result = $this->store->decide( $record, $decision, 'mcp_client', $minutes );
+		$this->log_decision( $decision, $result, $actor, isset( $record[0]['access'] ) );
 		return $result;
 	}
 
 	public function enqueue( array $input, array $actor ) {
 		$id = $input['review_id'];
 		[ $record ] = $this->store->load( $id );
-		if ( ! $this->owns( $record, $actor ) ) { return $this->unavailable(); }
+		if ( ! $this->owns( $record, $actor ) || isset( $record['access'] ) ) { return $this->unavailable(); }
 		$task = self::task_id( $id, $record['owner'] );
 		if ( $record['status'] !== 'approved' || ( $record['entries'][0]['status'] ?? '' ) !== 'pending' ) {
 			$existing = Queue::status( $task, $record['owner'] );
 			return is_wp_error( $existing ) ? $this->unavailable() : $existing;
 		}
-		if ( ! $this->allows_record( $record, $actor ) ) { return $this->unavailable(); }
+		if ( ! $this->authorizes( $this->tokens->resume( self::reference( $actor ) ) ) || ! $this->allows_record( $record, $actor ) ) { return $this->unavailable(); }
 		if ( isset( $record['network'] ) ) {
 			return $this->network ? $this->network->enqueue_review( $id, $record, $actor ) : $this->unavailable();
 		}
 		$payload = array( 'review' => $id, 'connection' => self::reference( $actor ), 'site' => Settings::identity(), 'issuer' => Settings::issuer() );
+		if ( isset( $record['decision']['access_id'] ) ) { $payload['temporary_operation'] = $record['entries'][0]['tool']; }
 		$result = Queue::enqueue( self::KIND, $payload, $record['owner'], get_current_blog_id(), $task );
 		return is_wp_error( $result ) ? $result : array_merge( $result, array( 'poll_tool' => 'pom_get_task' ) );
 	}
 
 	public function execute_task( array $payload, array $row ) {
 		$result = $this->run_task( $payload, $row );
-		( new Log( new Storage() ) )->record( 'review_execution', is_wp_error( $result ) ? 'error' : 'success', array( 'auth_type' => 'oauth', 'user_id' => (int) ( $payload['connection']['user_id'] ?? 0 ) ) );
+		$action = isset( $payload['temporary_operation'] ) ? 'temporary_' . $payload['temporary_operation'] : 'review_execution';
+		( new Log( new Storage() ) )->record( $action, is_wp_error( $result ) ? 'error' : 'success', array( 'auth_type' => 'oauth', 'user_id' => (int) ( $payload['connection']['user_id'] ?? 0 ) ) );
 		return $result;
 	}
 
@@ -170,17 +194,17 @@ final class Reviews {
 		wp_set_current_user( $actor['user_id'] );
 		try {
 			$stored = $this->store->load( $payload['review'] );
-			if ( ! $this->authorizes( $actor ) || ! $this->owns( $stored[0], $actor ) || isset( $stored[0]['network'] ) || ! hash_equals( $row['owner'], self::owner( $actor ) ) ) { return $this->unavailable(); }
+			if ( ! $this->authorizes( $actor ) || ! $this->owns( $stored[0], $actor ) || isset( $stored[0]['network'] ) || isset( $stored[0]['access'] ) || ! hash_equals( $row['owner'], self::owner( $actor ) ) ) { return $this->unavailable(); }
 			$entry = $stored[0]['entries'][0];
 			$operation = $this->operations[ $entry['tool'] ] ?? null;
-			if ( ! $operation || ( AccountDestination::actor( $actor ) && ! AccountDestination::allows( $operation ) ) ) { return $this->unavailable(); }
+			if ( ! $operation || ! $this->allows_record( $stored[0], $actor ) ) { return $this->unavailable(); }
 			$preview = self::preview_operation( $operation, $entry['arguments'], $actor );
 			if ( is_wp_error( $preview ) ) { return $preview; }
 			if ( ! $this->authorizes( $this->tokens->resume( $reference ) ) ) { return $this->unavailable(); }
 			$permission = ( $operation->permission )( $entry['arguments'] );
 			if ( $permission !== true ) { return is_wp_error( $permission ) ? $permission : $this->unavailable(); }
-			return $this->store->apply( $stored, $operation->name, $entry['arguments'], $preview, function ( array $args ) use ( $operation, $actor ) {
-				if ( ! $operation->allows_site_writes() ) { return $this->unavailable(); }
+			return $this->store->apply( $stored, $operation->name, $entry['arguments'], $preview, function ( array $args ) use ( $operation, $actor, $stored ) {
+				if ( ! $this->allows_record( $stored[0], $actor ) ) { return $this->unavailable(); }
 				return $operation->uses_actor ? ( $operation->execute )( $args, $actor ) : ( $operation->execute )( $args );
 			}, fn() => $this->unavailable() );
 		} finally { wp_set_current_user( $previous ); }
@@ -237,8 +261,9 @@ final class Reviews {
 		if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'POST' ) {
 			check_admin_referer( $nonce );
 			$decision = isset( $_POST['decision'] ) && is_string( $_POST['decision'] ) ? wp_unslash( $_POST['decision'] ) : '';
-			$result = $this->store->decide( $stored, $decision, 'wordpress' );
-			$this->log_decision( $decision, $result, array( 'auth_type' => 'wordpress', 'user_id' => get_current_user_id() ) );
+			$minutes = in_array( $_POST['duration_minutes'] ?? '', array( '60', '120' ), true ) ? (int) $_POST['duration_minutes'] : null;
+			$result = $this->store->decide( $stored, $decision, 'wordpress', $minutes );
+			$this->log_decision( $decision, $result, array( 'auth_type' => 'wordpress', 'user_id' => get_current_user_id() ), isset( $record['access'] ) );
 			if ( is_wp_error( $result ) ) { wp_die( esc_html( $result->get_error_message() ), '', array( 'response' => 409 ) ); }
 			wp_safe_redirect( self::url( $id ), 303 );
 			exit;
@@ -246,6 +271,10 @@ final class Reviews {
 		header( 'X-Frame-Options: DENY', true );
 		$description = self::describe( $id, $record );
 		ob_start();
+		if ( isset( $record['access'] ) ) {
+			WriteAccess::render( $description, $nonce );
+			wp_die( ob_get_clean(), esc_html( $record['tool'] ), array( 'response' => 200 ) );
+		}
 		?>
 		<p><?php esc_html_e( 'Review the exact change below. Approval lets your assistant queue it and does not apply it immediately.', 'pom-framework' ); ?></p>
 		<p><?php echo esc_html( $description['site_url'] . ' · ' . $description['expires_at'] ); ?></p>
@@ -261,16 +290,21 @@ final class Reviews {
 		wp_die( ob_get_clean(), esc_html( $record['tool'] ), array( 'response' => 200 ) );
 	}
 
-	private function log_decision( string $decision, $result, array $actor ): void {
-		$status = is_wp_error( $result ) || ! in_array( $decision, array( 'approved', 'rejected' ), true ) ? 'error' : $decision;
-		( new Log( new Storage() ) )->record( 'review_decision', $status, $actor );
+	private function log_decision( string $decision, $result, array $actor, bool $access ): void {
+		$status = is_wp_error( $result ) || ! in_array( $decision, array( 'approved', 'rejected', 'revoked' ), true ) ? 'error' : $decision;
+		( new Log( new Storage() ) )->record( $access ? 'temporary_write_access' : 'review_decision', $status, $actor );
 	}
 
 	public static function describe( string $id, array $record ): array {
 		$status = in_array( 'executing', array_column( $record['entries'], 'status' ), true ) ? 'executing_or_uncertain' : $record['status'];
-		return array( 'review_id' => $id, 'approval_status' => $status, 'approval_required' => $status === 'pending',
+		$result = array( 'review_id' => $id, 'approval_status' => $status, 'approval_required' => $status === 'pending',
 			'review_url' => self::url( $id ), 'title' => $record['tool'], 'site_url' => $record['network']['issuer'] ?? Settings::issuer(), 'expires_at' => gmdate( 'c', $record['expires'] ),
 			'operations' => $record['entries'], 'review_mode' => $record['review_mode'], 'decision' => $record['decision'] ?? null );
+		if ( isset( $record['access'] ) ) {
+			$result['write_access'] = $record['access'];
+			$result['write_access']['labels'] = array_intersect_key( WriteAccess::labels(), $record['access']['operations'] );
+		}
+		return $result;
 	}
 
 	private function owns( ?array $record, array $actor ): bool {

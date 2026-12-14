@@ -45,7 +45,7 @@ $oauth_fields = array( 'response_type', 'client_id', 'redirect_uri', 'scope', 's
 		<p style="margin-bottom: 0.5rem;"><strong><?php esc_html_e( 'Resource', 'pom-framework' ); ?>:</strong><br><code><?php echo esc_html( $data['resource'] ); ?></code></p>
 		<p style="margin-bottom: 0.5rem;"><strong><?php esc_html_e( 'Scopes', 'pom-framework' ); ?>:</strong><br> <?php echo implode( '<br>', array_map( 'esc_html', $data['scopes'] ) ); ?></p>
 		<?php if ( in_array( \POMFramework\Mcp\Settings::WRITE_SCOPE, $data['scopes'], true ) ) : ?>
-			<p><?php esc_html_e( 'This connection may request changes within your WordPress permissions. Each change requires a separate review.', 'pom-framework' ); ?></p>
+			<p><?php esc_html_e( 'This connection may request changes within your WordPress permissions. You can approve individual changes or grant supported direct edits for one or two hours in a separate confirmation.', 'pom-framework' ); ?></p>
 		<?php else : ?>
 			<p><?php esc_html_e( 'This connection may use the read-only POM MCP capabilities available to your WordPress account.', 'pom-framework' ); ?></p>
 		<?php endif; ?>

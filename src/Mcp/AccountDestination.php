@@ -45,6 +45,7 @@ final class AccountDestination {
 	}
 
 	public static function allows_tool( Operation $operation, array $actor ): bool {
+		if ( in_array( $operation->name, WriteAccess::TOOLS, true ) ) { return false; }
 		if ( self::allows( $operation ) || $operation->name === 'pom_get_task' ) { return true; }
 		return in_array( Settings::WRITE_SCOPE, $actor['scopes'], true ) && in_array( $operation->name, Reviews::TOOL_NAMES, true );
 	}

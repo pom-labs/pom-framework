@@ -17,6 +17,7 @@ final class Admin {
 
 	public function hooks(): void {
 		add_action( 'admin_menu', array( $this, 'menu' ) );
+		add_action( 'show_user_profile', array( WriteAccess::class, 'list_active' ) );
 		add_action( 'admin_post_' . self::ACTION, array( $this, 'handle' ) );
 	}
 
@@ -295,6 +296,7 @@ CSS
 				<h2 id="pom-mcp-settings-heading"><?php esc_html_e( 'Settings', 'pom-framework' ); ?></h2>
 				<?php $this->render_settings( $settings, $requirements, $controls ); ?>
 			</section>
+			<?php WriteAccess::list_active(); ?>
 			<?php $this->render_activity( $storage ); ?>
 			<?php if ( isset( $controls['credentials'] ) && $storage->ready() ) : ?>
 				<section class="pom-mcp-panel" aria-labelledby="pom-mcp-credentials-heading">
@@ -367,7 +369,7 @@ CSS
 				<?php if ( isset( $controls['writes'] ) ) : ?>
 				<tr>
 					<th scope="row"><?php esc_html_e( 'Reviewed changes', 'pom-framework' ); ?></th>
-					<td><label><input type="checkbox" name="writes" value="1" <?php checked( $settings['writes'] ); ?>> <?php esc_html_e( 'Allow reviewed changes through OAuth', 'pom-framework' ); ?></label><p class="description"><?php echo esc_html( $gateway ? __( 'Each change requires authorization and approval on its destination website.', 'pom-framework' ) : __( 'Each change requires approval and the connected account’s current WordPress permissions.', 'pom-framework' ) ); ?></p></td>
+					<td><label><input type="checkbox" name="writes" value="1" <?php checked( $settings['writes'] ); ?>> <?php esc_html_e( 'Allow reviewed changes through OAuth', 'pom-framework' ); ?></label><p class="description"><?php echo esc_html( $gateway ? __( 'Each change requires authorization and approval on its destination website.', 'pom-framework' ) : __( 'Approve individual changes or authorize supported direct edits for one or two hours. Your current WordPress permissions always apply.', 'pom-framework' ) ); ?></p></td>
 				</tr>
 				<?php endif; ?>
 				<?php if ( $permissions ) : ?>
@@ -481,6 +483,7 @@ CSS
 			'denied' => __( 'Denied', 'pom-framework' ),
 			'approved' => __( 'Approved', 'pom-framework' ),
 			'rejected' => __( 'Rejected', 'pom-framework' ),
+			'revoked' => __( 'Revoked', 'pom-framework' ),
 		);
 		?>
 		<section id="pom-mcp-activity" class="pom-mcp-panel" aria-labelledby="pom-mcp-activity-heading">

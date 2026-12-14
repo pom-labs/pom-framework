@@ -58,8 +58,15 @@ final class Elicitation {
 			|| stripos( (string) $this->request->get_header( 'accept' ), 'text/event-stream' ) === false ) { return; }
 		$message = "Review POM MCP changes\nSite: " . $review['site_url'] . "\nOperation: " . $review['title'] . "\nExpires: " . $review['expires_at'] . "\nWordPress review: " . $review['review_url']
 			. "\nApproval allows your assistant to queue the exact change.\n\n" . wp_json_encode( $review['operations'], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+		$access = $review['write_access'] ?? null;
+		if ( $access ) {
+			$message = "Temporary POM MCP write access\nSite: " . $review['site_url'] . "\nClient: " . $access['client']
+				. ( $access['page_id'] ? "\nOnly page #" . $access['page_id'] : "\nApplies across this site" )
+				. "\n- " . implode( "\n- ", $access['labels'] )
+				. "\nThis connection can make these changes without further prompts for the selected duration, including from other conversations. Review or revoke in WordPress: " . $review['review_url'];
+		}
 		if ( strlen( $message ) <= 128 * 1024 ) {
-			$this->offer = array( 'review_id' => $review['review_id'], 'expires' => strtotime( $review['expires_at'] ), 'message' => $message );
+			$this->offer = array( 'review_id' => $review['review_id'], 'expires' => strtotime( $review['expires_at'] ), 'message' => $message, 'minutes' => $access['duration_minutes'] ?? null );
 		}
 	}
 
@@ -77,12 +84,15 @@ final class Elicitation {
 		if ( ! $record || $record['id'] !== $payload['id'] || $record['expires'] < time() || $record['action'] !== null ) { return new WP_REST_Response( null, 409 ); }
 		$reply = $payload['result'] ?? null;
 		$action = is_array( $reply ) ? ( $reply['action'] ?? '' ) : ( isset( $payload['error'] ) ? 'cancel' : '' );
+		$access = ! empty( $record['access'] );
+		$minutes = $reply['content']['duration_minutes'] ?? null;
 		if ( ! in_array( $action, array( 'accept', 'decline', 'cancel' ), true ) || ( $action === 'accept'
-			&& ( ! is_bool( $reply['content']['confirm'] ?? null ) || array_keys( $reply['content'] ) !== array( 'confirm' ) ) ) ) { return new WP_REST_Response( null, 400 ); }
+			&& ( ! is_bool( $reply['content']['confirm'] ?? null ) || count( $reply['content'] ) !== ( $access ? 2 : 1 )
+				|| ( $access && ! in_array( $minutes, array( '60', '120' ), true ) ) ) ) ) { return new WP_REST_Response( null, 400 ); }
 		$record['action'] = $action === 'decline' ? 'rejected' : ( $action === 'accept' && $reply['content']['confirm'] ? 'approved' : 'cancel' );
 		if ( ! $store->replace( $slot, $raw, $record ) ) { return new WP_REST_Response( null, 409 ); }
 		if ( $record['action'] === 'cancel' ) { return new WP_REST_Response( null, 202 ); }
-		$result = $this->reviews->client_decide( $record['review_id'], $this->actor, $record['action'] );
+		$result = $this->reviews->client_decide( $record['review_id'], $this->actor, $record['action'], $access && $action === 'accept' ? (int) $minutes : null );
 		return is_wp_error( $result ) ? rest_convert_error_to_response( $result ) : new WP_REST_Response( null, 202 );
 	}
 
@@ -102,15 +112,20 @@ final class Elicitation {
 		$this->offer = null;
 		$slot = $this->slot();
 		$id = 'pom-review-' . wp_generate_uuid4();
-		$record = array( 'id' => $id, 'review_id' => $offer['review_id'], 'expires' => $offer['expires'], 'action' => null );
+		$record = array( 'id' => $id, 'review_id' => $offer['review_id'], 'expires' => $offer['expires'], 'action' => null, 'access' => isset( $offer['minutes'] ) );
 		[ $old, $raw ] = $this->read_slot( $slot );
 		if ( $old ) {
 			if ( $old['expires'] >= time() && ( $old['action'] === null || $old['review_id'] === $record['review_id'] ) ) { return $served; }
 			if ( ! ( new ReviewStore() )->replace( $slot, $raw, $record ) ) { return $served; }
 		} elseif ( ! add_option( $slot, $record, '', false ) ) { return $served; }
+		$fields = array();
+		if ( $record['access'] ) {
+			$fields['duration_minutes'] = array( 'type' => 'string', 'title' => 'Duration in minutes from approval', 'enum' => array( '60', '120' ), 'default' => (string) $offer['minutes'] );
+		}
+		$fields['confirm'] = array( 'type' => 'boolean', 'title' => $record['access'] ? 'Authorize temporary write access' : 'Approve this exact change', 'default' => false );
 		$rpc = array( 'jsonrpc' => '2.0', 'id' => $id, 'method' => 'elicitation/create', 'params' => array(
 			'message' => $offer['message'],
-			'requestedSchema' => array( 'type' => 'object', 'properties' => array( 'confirm' => array( 'type' => 'boolean', 'title' => 'Approve this exact change', 'default' => false ) ), 'required' => array( 'confirm' ) ),
+			'requestedSchema' => array( 'type' => 'object', 'properties' => $fields, 'required' => array_keys( $fields ) ),
 		) );
 		header( 'Content-Type: text/event-stream; charset=utf-8' );
 		header( 'Cache-Control: no-store' );
