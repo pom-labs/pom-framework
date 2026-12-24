@@ -15,9 +15,9 @@ final class Settings {
 	public const WRITE_SCOPE = 'mcp:write';
 	public const MANAGE_CAPABILITY = 'pom_manage_mcp';
 
-	public static function get(): array {
-		$value = get_option( self::OPTION, array() );
-		$settings = wp_parse_args( is_array( $value ) ? $value : array(), array(
+	/** Delegated saves omit hidden fields. Apply the same defaults during requests and queue dispatch. */
+	private static function with_defaults( $value ): array {
+		return wp_parse_args( is_array( $value ) ? $value : array(), array(
 			'enabled' => false,
 			'oauth' => true,
 			'writes' => false,
@@ -29,6 +29,16 @@ final class Settings {
 			'origins' => array(),
 			'rate_limit' => 60,
 		) );
+	}
+
+	/** Maintenance can check another site's queue before its own worker revalidates the connection. */
+	public static function review_queue_enabled( int $blog ): bool {
+		$site = self::with_defaults( get_blog_option( $blog, self::OPTION, array() ) );
+		return $site['enabled'] && $site['writes'] && $site['oauth'];
+	}
+
+	public static function get(): array {
+		$settings = self::with_defaults( get_option( self::OPTION, array() ) );
 		if ( AccountGateway::registered() ) {
 			$settings['api_key'] = false;
 			$settings['account_destination'] = false;

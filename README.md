@@ -795,7 +795,7 @@ On a site with a product that supplies reviewed writes, enable **Allow reviewed 
 2. Call `pom_apply_review` with the approved `review_id`. It returns a task receipt. The background worker checks the original connection, current permissions and the exact preview before applying the operation.
 3. Poll `pom_get_task` using the returned ID. The receipt belongs to the same connection and site. Inspect the destination before repeating an uncertain operation.
 
-Approval leaves the site unchanged until its task runs. The site's normal WordPress cron must run for the worker to apply a queued operation. Turning off reviewed changes prevents new application requests and prevents queued changes from running while the setting is off.
+Approval leaves the site unchanged until its task runs. The site's normal WordPress cron must run for the worker to apply a queued operation. When a delegated manager enables reviewed changes, the queue uses the site's existing OAuth setting. OAuth is enabled by default. Turning off OAuth or reviewed changes prevents new application requests and prevents queued changes from running while the setting is off.
 
 ### Authorize repeated edits on one site
 

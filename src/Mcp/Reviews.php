@@ -27,10 +27,7 @@ final class Reviews {
 
 	public function hooks(): void {
 		Queue::hooks();
-		Queue::register( self::KIND, array( $this, 'execute_task' ), static function ( int $blog ): bool {
-			$site = get_blog_option( $blog, Settings::OPTION, array() );
-			return is_array( $site ) && ! empty( $site['enabled'] ) && ! empty( $site['writes'] ) && ! empty( $site['oauth'] );
-		} );
+		Queue::register( self::KIND, array( $this, 'execute_task' ), array( Settings::class, 'review_queue_enabled' ) );
 		add_action( 'admin_post_' . self::ACTION, array( $this, 'browser_review' ) );
 		add_action( 'admin_post_nopriv_' . self::ACTION, 'auth_redirect' );
 	}
