@@ -101,8 +101,16 @@ final class Settings {
 		}
 
 		$minimum_role = apply_filters( 'pom_mcp_minimum_role', 'administrator' );
-		return in_array( 'administrator', $actor->roles, true )
-			|| ( $minimum_role === 'editor' && in_array( 'editor', $actor->roles, true ) );
+		if ( in_array( 'administrator', $actor->roles, true ) ) {
+			return true;
+		}
+		if ( $minimum_role !== 'editor' ) {
+			return false;
+		}
+
+		/** Let hosts recognize equivalent assigned roles only when Editor connections are enabled. */
+		$roles = apply_filters( 'pom_mcp_editor_roles', array( 'editor' ) );
+		return is_array( $roles ) && (bool) array_intersect( $actor->roles, $roles );
 	}
 
 	/** The account controller keeps its own administration policy. */
